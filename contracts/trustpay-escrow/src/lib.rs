@@ -229,11 +229,9 @@ impl TrustPayEscrow {
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&client, &env.current_contract_address(), &total_amount);
 
-        // Principal split calculation
+        // Principal split calculation (overflow-safe 70/30)
         let (principal_blend, principal_liquid) = if yield_enabled {
-            let blend = (total_amount * 70) / 100;
-            let liquid = total_amount - blend;
-            (blend, liquid)
+            split_70_30(total_amount)
         } else {
             (0, total_amount)
         };
@@ -259,7 +257,7 @@ impl TrustPayEscrow {
         };
 
         let count: u64 = env.storage().persistent().get(&DataKey::ProjectCount).unwrap_or(0);
-        let project_id = count + 1;
+        let project_id = count.checked_add(1).expect("Project ID overflow");
         
         env.storage().persistent().set(&DataKey::Project(project_id), &project);
         env.storage().persistent().set(&DataKey::ProjectCount, &project_id);
@@ -437,7 +435,10 @@ impl TrustPayEscrow {
         assert!(milestone.state == MilestoneState::Submitted, "Milestone not submitted");
         assert!(milestone.revisions_remaining > 0, "No revisions remaining for milestone");
         
-        milestone.revisions_remaining -= 1;
+        milestone.revisions_remaining = milestone
+            .revisions_remaining
+            .checked_sub(1)
+            .expect("Revisions underflow");
         milestone.state = MilestoneState::InRevision;
         milestone.submitted_at = 0; // Resets 7-day auto-release timelock
         project.milestones.set(milestone_index, milestone.clone());
@@ -484,8 +485,7 @@ impl TrustPayEscrow {
 
             // Distribute accrued yield if yield is enabled
             if project.yield_enabled && project.accrued_yield > 0 {
-                let client_yield = (project.accrued_yield * 70) / 100;
-                let platform_yield = project.accrued_yield - client_yield;
+                let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
                 if client_yield > 0 {
                     token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
@@ -522,8 +522,12 @@ impl TrustPayEscrow {
 
         let now = env.ledger().timestamp();
         let auto_release_delay: u64 = 7 * 24 * 60 * 60; // 7 days in seconds (604,800s)
+        let release_at = milestone
+            .submitted_at
+            .checked_add(auto_release_delay)
+            .expect("Timestamp overflow");
         assert!(
-            now >= milestone.submitted_at + auto_release_delay,
+            now >= release_at,
             "Timelock review period has not expired"
         );
 
@@ -551,8 +555,7 @@ impl TrustPayEscrow {
             project.state = ProjectState::Completed;
 
             if project.yield_enabled && project.accrued_yield > 0 {
-                let client_yield = (project.accrued_yield * 70) / 100;
-                let platform_yield = project.accrued_yield - client_yield;
+                let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
                 if client_yield > 0 {
                     token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
@@ -726,14 +729,21 @@ impl TrustPayEscrow {
 
         let now = env.ledger().timestamp();
         let timeout_delay: u64 = 14 * 24 * 60 * 60; // 14 days in seconds (1,209,600s)
+        let timeout_at = project
+            .dispute_raised_at
+            .checked_add(timeout_delay)
+            .expect("Timestamp overflow");
         assert!(
-            now >= project.dispute_raised_at + timeout_delay,
+            now >= timeout_at,
             "14-day arbiter inactivity window has not elapsed"
         );
 
         let (client_amount, freelancer_amount) = if split_50_50 {
             let client_share = project.remaining_amount / 2;
-            let freelancer_share = project.remaining_amount - client_share;
+            let freelancer_share = project
+                .remaining_amount
+                .checked_sub(client_share)
+                .expect("Underflow");
             (client_share, freelancer_share)
         } else {
             (project.remaining_amount, 0)
@@ -811,8 +821,7 @@ fn execute_dispute_settlement(
 
     // If yield was enabled, distribute yield shares (70% client, 30% platform) upon dispute resolution
     if project.yield_enabled && project.accrued_yield > 0 {
-        let client_yield = (project.accrued_yield * 70) / 100;
-        let platform_yield = project.accrued_yield - client_yield;
+        let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
         if client_yield > 0 {
             token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
@@ -834,4 +843,14 @@ fn execute_dispute_settlement(
         (symbol_short!("project"), symbol_short!("resolved")),
         (project_id, client_amount, freelancer_amount),
     );
+}
+
+/// Computes an overflow-safe 70/30 integer split for any non-negative i128 amount up to i128::MAX.
+pub(crate) fn split_70_30(amount: i128) -> (i128, i128) {
+    assert!(amount >= 0, "Amount cannot be negative");
+    let whole = (amount / 100).checked_mul(70).expect("Split overflow");
+    let rem = ((amount % 100).checked_mul(70).expect("Split overflow")) / 100;
+    let share_70 = whole.checked_add(rem).expect("Split overflow");
+    let share_30 = amount.checked_sub(share_70).expect("Split underflow");
+    (share_70, share_30)
 }

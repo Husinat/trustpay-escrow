@@ -1483,4 +1483,61 @@ fn test_auto_release_routes_platform_yield_to_treasury_only() {
     assert_eq!(token_client.balance(&freelancer_addr), 1000);
 }
 
+#[test]
+fn test_split_70_30_large_i128_no_overflow() {
+    let max = i128::MAX;
+    let (share_70, share_30) = crate::split_70_30(max);
+    assert_eq!(share_70 + share_30, max);
+    assert_eq!(share_70, (max / 100) * 70 + ((max % 100) * 70) / 100);
+
+    let near_max = i128::MAX - 99;
+    let (s70, s30) = crate::split_70_30(near_max);
+    assert_eq!(s70 + s30, near_max);
+
+    assert_eq!(crate::split_70_30(0), (0, 0));
+    assert_eq!(crate::split_70_30(1), (0, 1));
+    assert_eq!(crate::split_70_30(99), (69, 30));
+    assert_eq!(crate::split_70_30(100), (70, 30));
+    assert_eq!(crate::split_70_30(1000), (700, 300));
+}
+
+#[test]
+#[should_panic(expected = "Timestamp overflow")]
+fn test_auto_release_timestamp_overflow_panics() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    env.ledger().set_timestamp(u64::MAX - 10);
+    let deliverable = String::from_str(&env, "ipfs://QmOverflowTest");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+
+    escrow_client.auto_release_milestone(&p_id, &0, &None);
+}
+
 
