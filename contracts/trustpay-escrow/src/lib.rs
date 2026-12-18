@@ -58,6 +58,7 @@ pub struct Project {
     pub accrued_yield: i128,
     pub arbiters: Vec<Address>,
     pub dispute_raised_at: u64,
+    pub deadline: Option<u64>,
 }
 
 #[contracttype]
@@ -265,6 +266,7 @@ impl TrustPayEscrow {
             accrued_yield: 0,
             arbiters,
             dispute_raised_at: 0,
+            deadline: None,
         };
 
         let count: u64 = env.storage().persistent().get(&DataKey::ProjectCount).unwrap_or(0);
@@ -279,6 +281,124 @@ impl TrustPayEscrow {
         );
         
         project_id
+    }
+
+    /// Creates a project with an optional on-chain deadline timestamp.
+    pub fn create_project_with_deadline(
+        env: Env,
+        client: Address,
+        freelancer: Option<Address>,
+        arbiter: Address,
+        token: Address,
+        milestone_amounts: Vec<i128>,
+        yield_enabled: bool,
+        deadline: Option<u64>,
+    ) -> u64 {
+        if let Some(d) = deadline {
+            assert!(d > env.ledger().timestamp(), "Deadline must be in the future");
+        }
+        let project_id = Self::create_project(
+            env.clone(),
+            client,
+            freelancer,
+            arbiter,
+            token,
+            milestone_amounts,
+            yield_enabled,
+        );
+        if deadline.is_some() {
+            let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+            project.deadline = deadline;
+            env.storage().persistent().set(&DataKey::Project(project_id), &project);
+        }
+        project_id
+    }
+
+    /// Sets or extends the on-chain project deadline forward. Only callable by project.client.
+    pub fn extend_deadline(env: Env, project_id: u64, new_deadline: u64) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        assert!(new_deadline > env.ledger().timestamp(), "Deadline must be in the future");
+
+        if let Some(current_deadline) = project.deadline {
+            assert!(new_deadline > current_deadline, "New deadline must be later than current deadline");
+        }
+
+        project.deadline = Some(new_deadline);
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("deadline")),
+            (project_id, new_deadline),
+        );
+    }
+
+    /// Allows the client to reclaim remaining unsubmitted Pending milestone funds after
+    /// deadline + 7-day grace period, provided no milestone is currently Submitted for review.
+    pub fn claim_expired_pending_funds(env: Env, project_id: u64) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+
+        let deadline = project.deadline.expect("Project deadline not set");
+        let grace_period: u64 = 7 * 24 * 60 * 60; // 7 days in seconds (604,800s)
+        let expiry = deadline.checked_add(grace_period).expect("Timestamp overflow");
+        assert!(
+            env.ledger().timestamp() > expiry,
+            "Deadline grace period has not elapsed"
+        );
+
+        let mut pending_refund: i128 = 0;
+        for m in project.milestones.iter() {
+            assert!(
+                m.state != MilestoneState::Submitted,
+                "Cannot claim while a milestone is submitted for review"
+            );
+            if m.state == MilestoneState::Pending || m.state == MilestoneState::InRevision {
+                pending_refund = pending_refund.checked_add(m.amount).expect("Refund overflow");
+            }
+        }
+
+        assert!(
+            pending_refund > 0 && pending_refund <= project.remaining_amount,
+            "No pending funds to refund"
+        );
+
+        project.remaining_amount = project
+            .remaining_amount
+            .checked_sub(pending_refund)
+            .expect("Remaining balance underflow");
+        project.state = ProjectState::Completed;
+
+        let token_client = token::Client::new(&env, &project.token);
+        token_client.transfer(&env.current_contract_address(), &project.client, &pending_refund);
+
+        let mut total_out = pending_refund;
+        if project.yield_enabled && project.accrued_yield > 0 {
+            let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
+            if client_yield > 0 {
+                token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
+            }
+            if platform_yield > 0 {
+                let platform_recipient = treasury_recipient(&env);
+                token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
+            }
+            total_out = total_out
+                .checked_add(project.accrued_yield)
+                .expect("Total out overflow");
+            project.accrued_yield = 0;
+        }
+
+        sub_locked_liability(&env, &project.token, total_out);
+        assert_token_solvency(&env, &project.token);
+
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("expired")),
+            (project_id, pending_refund),
+        );
     }
 
     /// Atomic deposit-on-award (Option A): locks funds and binds winning freelancer in one atomic transaction.

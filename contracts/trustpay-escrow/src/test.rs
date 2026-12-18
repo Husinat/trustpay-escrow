@@ -1833,4 +1833,190 @@ fn test_accrue_yield_cross_project_principal_drain_prevented() {
     assert_eq!(token_client.balance(&contract_id), 0);
 }
 
+#[test]
+fn test_claim_expired_pending_funds_succeeds_past_deadline_and_grace() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(400);
+    amounts.push_back(600);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Freelancer completes milestone 0, then ghosts milestone 1
+    let deliverable = String::from_str(&env, "ipfs://QmMilestone0");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+    escrow_client.approve_milestone(&p_id, &0, &None);
+    assert_eq!(token_client.balance(&freelancer_addr), 400);
+
+    // Advance past deadline + 7-day grace period
+    env.ledger().set_timestamp(deadline + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+
+    assert_eq!(token_client.balance(&client_addr), 600);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+    let project = escrow_client.get_project(&p_id);
+    assert_eq!(project.remaining_amount, 0);
+    assert_eq!(project.state, ProjectState::Completed);
+}
+
+#[test]
+#[should_panic(expected = "Deadline grace period has not elapsed")]
+fn test_claim_expired_pending_funds_blocked_before_grace_period() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Exactly at deadline + grace_period (not past it)
+    env.ledger().set_timestamp(deadline + 7 * 86_400);
+    escrow_client.claim_expired_pending_funds(&p_id);
+}
+
+#[test]
+#[should_panic(expected = "Cannot claim while a milestone is submitted for review")]
+fn test_claim_expired_pending_funds_blocked_when_milestone_submitted() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Freelancer submits deliverable before deadline
+    env.ledger().set_timestamp(4000);
+    let deliverable = String::from_str(&env, "ipfs://QmSubmittedBeforeDeadline");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+
+    // Advance past deadline + grace period — client must still be blocked
+    env.ledger().set_timestamp(deadline + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+}
+
+#[test]
+fn test_extend_deadline_moves_expiry_forward() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(5000),
+    );
+
+    // Client extends deadline to 10_000
+    escrow_client.extend_deadline(&p_id, &10_000);
+    assert_eq!(escrow_client.get_project(&p_id).deadline, Some(10_000));
+
+    // Claiming past old deadline + grace fails
+    env.ledger().set_timestamp(5000 + 7 * 86_400 + 1);
+    assert!(escrow_client.try_claim_expired_pending_funds(&p_id).is_err());
+
+    // Claiming past new deadline + grace succeeds
+    env.ledger().set_timestamp(10_000 + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+    assert_eq!(token_client.balance(&client_addr), 1000);
+}
+
 
