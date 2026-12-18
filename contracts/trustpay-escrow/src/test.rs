@@ -180,8 +180,8 @@ fn test_yield_interest_split_on_milestone_approval() {
         &true,
     );
 
-    // Simulate interest earned from Blend (100 tokens of yield minted to contract)
-    token_admin_client.mint(&contract_id, &100);
+    // Simulate interest earned from Blend (100 tokens of yield transferred by oracle)
+    token_admin_client.mint(&oracle_addr, &100);
     escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
 
     // Submit and approve milestone
@@ -239,8 +239,8 @@ fn test_yield_dispute_resolution_with_reserve() {
     // Raise dispute
     escrow_client.raise_dispute(&client_addr, &p_id);
 
-    // Accrue yield (50 tokens yield)
-    token_admin_client.mint(&contract_id, &50);
+    // Accrue yield (50 tokens yield transferred by oracle)
+    token_admin_client.mint(&oracle_addr, &50);
     escrow_client.accrue_yield(&oracle_addr, &p_id, &50);
 
     // Resolve dispute: 400 to client, 600 to freelancer
@@ -544,8 +544,8 @@ fn test_accrue_yield_authorized_oracle_succeeds() {
         &true,
     );
 
-    // Mint yield to contract and call accrue_yield as authorized oracle
-    token_admin_client.mint(&contract_id, &75);
+    // Mint yield to oracle and call accrue_yield as authorized oracle
+    token_admin_client.mint(&oracle, &75);
     escrow_client.accrue_yield(&oracle, &p_id, &75);
 
     let proj = escrow_client.get_project(&p_id);
@@ -1465,7 +1465,7 @@ fn test_auto_release_routes_platform_yield_to_treasury_only() {
         &true,
     );
 
-    token_admin_client.mint(&contract_id, &100);
+    token_admin_client.mint(&oracle_addr, &100);
     escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
 
     let deliverable = String::from_str(&env, "ipfs://QmAutoReleaseYield");
@@ -1713,6 +1713,124 @@ fn test_set_project_arbiters_succeeds_with_client_and_freelancer_cosig() {
     assert!(!events.is_empty());
     let updated = escrow_client.get_project(&p_id);
     assert_eq!(updated.arbiters, new_arbiters);
+}
+
+#[test]
+fn test_accrue_yield_without_balance_reverts_atomically() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+
+    // Oracle has 0 tokens — accrue_yield must fail atomically without mutating state
+    let res = escrow_client.try_accrue_yield(&oracle_addr, &p_id, &500);
+    assert!(res.is_err());
+
+    let project = escrow_client.get_project(&p_id);
+    assert_eq!(project.accrued_yield, 0);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1000);
+}
+
+#[test]
+fn test_accrue_yield_cross_project_principal_drain_prevented() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+    let client_a = Address::generate(&env);
+    let freelancer_a = Address::generate(&env);
+    let client_b = Address::generate(&env);
+    let freelancer_b = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&treasury_addr);
+
+    token_admin_client.mint(&client_a, &1000);
+    token_admin_client.mint(&client_b, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let project_a = escrow_client.create_project(
+        &client_a,
+        &Some(freelancer_a.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+    let project_b = escrow_client.create_project(
+        &client_b,
+        &Some(freelancer_b.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 2000);
+
+    // Accrue 500 yield on Project A backed by actual token deposit from oracle
+    token_admin_client.mint(&oracle_addr, &500);
+    escrow_client.accrue_yield(&oracle_addr, &project_a, &500);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 2500);
+    assert_eq!(token_client.balance(&contract_id), 2500);
+
+    // Settle Project A completely
+    let deliverable = String::from_str(&env, "ipfs://QmProjectA");
+    escrow_client.submit_milestone(&project_a, &0, &deliverable);
+    escrow_client.approve_milestone(&project_a, &0, &None);
+
+    // Project A payouts: 1000 to freelancer_a, 350 (70%) to client_a, 150 (30%) to treasury
+    assert_eq!(token_client.balance(&freelancer_a), 1000);
+    assert_eq!(token_client.balance(&client_a), 350);
+    assert_eq!(token_client.balance(&treasury_addr), 150);
+
+    // Project B's 1000 principal remains 100% intact and withdrawable
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1000);
+    assert_eq!(token_client.balance(&contract_id), 1000);
+
+    let deliverable_b = String::from_str(&env, "ipfs://QmProjectB");
+    escrow_client.submit_milestone(&project_b, &0, &deliverable_b);
+    escrow_client.approve_milestone(&project_b, &0, &None);
+
+    assert_eq!(token_client.balance(&freelancer_b), 1000);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+    assert_eq!(token_client.balance(&contract_id), 0);
 }
 
 
