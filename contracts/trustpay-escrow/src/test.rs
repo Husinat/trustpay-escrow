@@ -1540,4 +1540,179 @@ fn test_auto_release_timestamp_overflow_panics() {
     escrow_client.auto_release_milestone(&p_id, &0, &None);
 }
 
+#[test]
+fn test_set_project_arbiters_client_only_when_unassigned() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &None,
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1.clone());
+    new_arbiters.push_back(arbiter2.clone());
+
+    // Client-only auth succeeds when project.freelancer is None
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_arbiters",
+            args: (p_id, new_arbiters.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let updated = escrow_client.get_project(&p_id);
+    assert_eq!(updated.arbiters, new_arbiters);
+}
+
+#[test]
+#[should_panic]
+fn test_set_project_arbiters_fails_without_freelancer_cosig() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1);
+    new_arbiters.push_back(arbiter2);
+
+    // Only client authorizes — must fail once freelancer is assigned
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_arbiters",
+            args: (p_id, new_arbiters.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+}
+
+#[test]
+fn test_set_project_arbiters_succeeds_with_client_and_freelancer_cosig() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr.clone()),
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1);
+    new_arbiters.push_back(arbiter2);
+
+    // Both client and freelancer co-authorize
+    env.mock_auths(&[
+        MockAuth {
+            address: &client_addr,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_arbiters",
+                args: (p_id, new_arbiters.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        MockAuth {
+            address: &freelancer_addr,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_arbiters",
+                args: (p_id, new_arbiters.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let updated = escrow_client.get_project(&p_id);
+    assert_eq!(updated.arbiters, new_arbiters);
+}
+
 

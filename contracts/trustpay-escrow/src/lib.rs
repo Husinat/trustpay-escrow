@@ -156,6 +156,9 @@ impl TrustPayEscrow {
     pub fn set_project_arbiters(env: Env, project_id: u64, arbiters: Vec<Address>) {
         let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
         project.client.require_auth();
+        if let Some(ref freelancer) = project.freelancer {
+            freelancer.require_auth();
+        }
         assert!(arbiters.len() >= 2, "Must specify at least 2 arbiters for multisig panel");
         assert!(project.state == ProjectState::Active, "Project is not active");
 
@@ -164,6 +167,11 @@ impl TrustPayEscrow {
             project.arbiter = first;
         }
         env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("arbiters")),
+            (project_id, arbiters),
+        );
     }
 
     pub fn is_authorized_arbiter(env: Env, project_id: u64, arbiter: Address) -> bool {
